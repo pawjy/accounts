@@ -54,6 +54,17 @@ sub run ($%) {
           $config = {
             %$config,
 
+            # Used by the session-handoff tests, including shared test servers.
+            handoff_clients => {tablet => {
+              source_context => 'trail-entry', target_context => 'trail-session',
+              redirect_uri => 'https://login.example.test/account/app/return',
+              providers => ['oauth2server', 'email'],
+            }, iphone => {
+              source_context => 'web-login', target_context => 'web',
+              redirect_uri => 'https://login.example.test/account/app/return',
+              providers => ['oauth2server', 'google', 'email'],
+            }},
+
             # for t/http/login-email.t
             login_email_rate_limit_ip_count => 3,
             login_email_rate_limit_ip_window => 600,
@@ -274,7 +285,6 @@ sub run ($%) {
         return Promise->all ([
           $args{receive_wd_data},
         ])->then (sub {
-          
           $data->{app_local_url} = $self->local_url ('app');
           $data->{app_client_url} = $self->client_url ('app');
           $data->{app_bearer} = $self->key ('app_bearer');

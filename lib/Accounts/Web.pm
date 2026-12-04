@@ -177,6 +177,8 @@ sub next_page ($$$) {
 
 use Accounts::AppServer;
 use Accounts::Web::Login;
+use Accounts::Web::Handoff;
+use Crypt::PRNG qw(random_bytes);
 use Accounts::Web::Groups;
 use Accounts::Web::Media;
 
@@ -216,6 +218,10 @@ sub main ($$) {
     return Accounts::Web::Media->icon ($app, $path);
   }
 
+  if (@$path == 3 and $path->[0] eq 'session' and $path->[1] eq 'handoff') {
+    return Accounts::Web::Handoff->main ($app, $path->[2]);
+  }
+
   if (@$path == 1 and $path->[0] eq 'session') {
     ## /session - Ensure that there is a session
     ##
@@ -239,27 +245,14 @@ sub main ($$) {
       my $session_row = $_[0];
       if (defined $session_row) {
         my $session_data = $session_row->get ('data');
-        if (defined $session_data->{session_id}) { # sessions before R5.10.3 does not have |session_id|
+        # Sessions before R5.10.3 have no session_id.
+        if (defined $session_data->{session_id}) {
           return [$session_row, 0];
         }
       }
 
-      $sk = id 100;
-      my $age = $MaxSessionTimeout;
-      my $ma = $app->config->get ('session_max_age') || 'Infinity';
-      $age = $ma if $ma < $age;
-      return $app->db->uuid_short (1)->then (sub {
-        my $session_id = $_[0]->[0];
-        my $data = {session_id => '' . $session_id};
-        return $app->db->insert ('session', [{
-          sk => $sk,
-          sk_context => $sk_context,
-          created => $time,
-          expires => $time + $age,
-          data => Dongry::Type->serialize ('json', $data),
-        }], source_name => 'master');
-      })->then (sub {
-        $session_row = $_[0]->first_as_row;
+      return $class->create_session ($app, $app->db, sk_context => $sk_context)->then (sub {
+        $session_row = $_[0];
         return [$session_row, 1];
       });
     })->then (sub {
@@ -440,12 +433,8 @@ sub main ($$) {
           // return $app->throw_error_json
                  ({reason => 'Bad session',
                    error_for_dev => "/ticket/add bad session"});
-      my $session_data = $session_row->get ('data');
-      
-      my $tickets = $app->bare_param_list ('ticket');
-      $session_data->{tickets}->{$_} = 1 for @$tickets;
-      return $session_row->update
-          ({data => $session_data}, source_name => 'master');
+      return $class->save_session_data ($app, $session_row,
+          tickets => $app->bare_param_list ('ticket')->to_a);
     })->then (sub {
       return $app->send_json ({});
     });
@@ -960,6 +949,62 @@ sub main ($$) {
   return $app->send_error (404);
 } # main
 
+# Shared by ordinary login and the one-time native handoff. Callers determine
+# identity; this helper only creates a fresh regular session with the usual TTL.
+sub create_session ($$$;%) {
+  my ($class, $app, $db, %args) = @_;
+  my $age = $MaxSessionTimeout;
+  my $ma = $app->config->get ('session_max_age') || 'Infinity';
+  $age = $ma if $ma < $age;
+  my $sk = $args{sk} // unpack ('H*', random_bytes (50));
+  my $now = time;
+  return $db->execute ('SELECT UUID_SHORT() AS id', {}, source_name => 'master')->then (sub {
+    return $db->insert ('session', [{
+      sk => $sk, sk_context => $args{sk_context},
+      created => $now, expires => $now + $age,
+      data => Dongry::Type->serialize ('json', {%{$args{data} || {}},
+          session_id => ''.$_[0]->first->{id}}),
+    }], source_name => 'master');
+  })->then (sub { return $_[0]->first_as_row });
+}
+
+# Ticket additions can overlap OAuth network calls. Merge them under the same
+# row lock as handoff issuance, and reject superseded authentication writes.
+sub save_session_data ($$$;%) {
+  my ($class, $app, $row, %args) = @_;
+  my $tr;
+  return $app->db->transaction->then (sub {
+    $tr = $_[0];
+    return $class->resume_session ($app, $tr);
+  })->then (sub {
+    my $current = $_[0] // return $app->throw_error_json ({reason => 'Bad session'});
+    my $data = $current->get ('data');
+    if (defined $args{tickets}) {
+      $data->{tickets}->{$_} = 1 for @{$args{tickets}};
+    } else {
+      my $original = json_bytes2perl $row->get_bare ('data');
+      my %auth = %$data;
+      delete $auth{tickets};
+      delete $original->{tickets};
+      die "Session changed\n" unless perl2json_bytes_for_record ($original) eq perl2json_bytes_for_record (\%auth);
+      my $updated = $row->get ('data');
+      $updated->{tickets} = $data->{tickets} if exists $data->{tickets};
+      $data = $updated;
+    }
+    my $set = {data => Dongry::Type->serialize ('json', $data)};
+    $set->{expires} = $args{expires} if defined $args{expires} && $args{expires} < $current->get ('expires');
+    return $tr->update ('session', $set, where => {sk => $row->get ('sk')});
+  })->then (sub {
+    return unless exists $args{login_log};
+    return $class->write_session_log ($app, $row, $args{time},
+        db => $tr, force => 1, extra_data => $args{login_log});
+  })->then (sub { return $tr->commit })->catch (sub {
+    my $error = $_[0];
+    return Promise->reject ($error) unless $tr;
+    return $tr->rollback->then (sub { die $error });
+  });
+}
+
 sub resume_session ($$;$) {
   my ($class, $app, $tr) = @_;
   my $sk = $app->bare_param ('sk') // '';
@@ -988,6 +1033,7 @@ sub resume_session ($$;$) {
 sub write_session_log ($$$$;%) {
   my ($class, $app, $session_row, $now, %args) = @_;
   my $data = {
+    %{$session_row->get ('data')->{handoff_audit} || {}},
     ua => $app->bare_param ('source_ua') // '',
     ipaddr => $app->bare_param ('source_ipaddr') // '',
   };
@@ -1001,7 +1047,7 @@ sub write_session_log ($$$$;%) {
     my $session_data = $session_row->get ('data');
     my $aid = $session_data->{account_id};
     my $sid = $session_data->{session_id};
-    return $app->db->insert ('session_recent_log', [{
+    return ($args{db} // $app->db)->insert ('session_recent_log', [{
       sk => $session_row->get ('sk'),
       sk_context => $session_row->get ('sk_context'),
       account_id => $aid ? 0+$aid : 0,

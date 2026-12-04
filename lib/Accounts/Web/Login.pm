@@ -96,7 +96,7 @@ sub login ($$$) {
           $session_data->{account_id} = $account_id;
           $session_data->{login_time} = 0+($app->bare_param ('login_time') || time);
           $session_data->{no_email} = 1;
-          return $session_row->update ({data => $session_data}, source_name => 'master');
+          return Accounts::Web->save_session_data ($app, $session_row);
         })->then (sub {
           my $data = {
             source_operation => 'create',
@@ -201,6 +201,7 @@ sub login ($$$) {
         $cb = $url;
       }
       
+      delete $session_data->{handoff_request} if $path->[0] eq 'login';
       my $state = id 50;
       my $scope = join $server->{scope_separator} // ' ', grep { defined }
           ## Both /login and /link uses |login_scope|.
@@ -218,6 +219,12 @@ sub login ($$$) {
       };
       
       my $sk_context = $session_row->get ('sk_context');
+      if (Accounts::Web::Handoff->requested ($app)) {
+        return $app->send_error_json ({reason => 'Invalid handoff request'}) if $path->[0] ne 'login';
+        Accounts::Web::Handoff->prepare ($app, $session_data, $sk_context, $server->{name})
+            or return $app->send_error_json ({reason => 'Invalid handoff request'});
+        $session_data->{action}->{select_account_on_multiple} = 1;
+      }
       my $client_id = $app->config->get ($server->{name} . '.client_id.' . $sk_context) //
                       $app->config->get ($server->{name} . '.client_id');
       my $client_secret = $app->config->get ($server->{name} . '.client_secret.' . $sk_context) //
@@ -259,8 +266,11 @@ sub login ($$$) {
         $ok->($auth_url);
       }) : Promise->reject ($app->send_error_json ({reason => 'Not a loginable |server|'})))->then (sub {
         my $auth_url = $_[0];
-        return $session_row->update ({data => $session_data}, source_name => 'master')->then (sub {
-          return $app->send_json ({authorization_url => $auth_url});
+        my $request = $session_data->{action}->{handoff_request};
+        return Accounts::Web->save_session_data ($app, $session_row,
+            expires => $request ? $request->{expires} : undef)->then (sub {
+          return $app->send_json ({authorization_url => $auth_url,
+              ($request ? (callback_state => $state) : ())});
         });
       })->then (sub {
         return $class->delete_old_sessions ($app);
@@ -433,7 +443,9 @@ sub login ($$$) {
             return $class->login_account ($app, $server, $session_data, $time)->then (sub {
               my $login_result = $_[0];
               if (defined $login_result->{multiple_accounts_found}) {
-                return $session_row->update ({data => $session_data}, source_name => 'master')->then (sub {
+                my $request = $session_data->{action}->{handoff_request};
+                $request->{awaiting_selection} = 1 if $request;
+                return Accounts::Web->save_session_data ($app, $session_row)->then (sub {
                   return $login_result; # need to be continued
                 });
               }
@@ -453,6 +465,7 @@ sub login ($$$) {
             my $app_data = $session_data->{action}->{app_data};
             return $app->send_json ({
               needs_account_selection => 1,
+              ($session_data->{action}->{handoff_request} ? (has_handoff => 1) : ()),
               accounts => $result->{accounts},
             });
           } else {
@@ -501,6 +514,10 @@ sub login ($$$) {
       my $endpoint = $session_data->{action}->{endpoint} // '';
       return $app->send_error_json ({reason => 'Bad login flow state'})
           unless $endpoint eq 'oauth' or $endpoint eq 'email';
+
+      my $request = $session_data->{action}->{handoff_request};
+      return $app->send_error_json ({reason => 'Bad login flow state'})
+          if $request and not $request->{awaiting_selection};
 
       my $time = time;
       return ($endpoint eq 'email' ?
@@ -573,6 +590,18 @@ sub login ($$$) {
         return $app->throw_error_json ({reason => 'Bad session'});
       }
 
+      if (Accounts::Web::Handoff->requested ($app)) {
+        $session_data->{action} = {endpoint => 'email-challenge', email_sha => $email_sha};
+        my $request = Accounts::Web::Handoff->prepare
+            ($app, $session_data, $session_row->get ('sk_context'), 'email')
+            or return $app->throw_error_json ({reason => 'Invalid handoff request'});
+        return Accounts::Web->save_session_data ($app, $session_row, expires => $request->{expires});
+      }
+      if (($session_data->{action} || {})->{handoff_request}) {
+        delete $session_data->{action};
+        return Accounts::Web->save_session_data ($app, $session_row);
+      }
+    })->then (sub {
       ## IP-based rate limit (Count all requests from account_log)
       return $app->db->select ('account_log', {
         action => 'login/email/request',
@@ -710,6 +739,13 @@ sub login ($$$) {
         return $app->throw_error_json ({reason => 'Bad session'});
       }
 
+      my $pending = $session_data->{action} || {};
+      my $handoff = $pending->{handoff_request};
+      if ($handoff && (($pending->{endpoint} // '') ne 'email-challenge' ||
+                       ($pending->{email_sha} // '') ne $email_sha)) {
+        return $app->throw_error_json ({reason => 'Bad login flow state'});
+      }
+
       return $app->db->select ('login_token', {
         email_sha => $email_sha,
         status => 1, # active
@@ -758,6 +794,7 @@ sub login ($$$) {
             };
             $session_data->{action} = {
               endpoint => 'email',
+              ($handoff ? (handoff_request => $handoff) : ()),
               operation => 'login',
             };
 
@@ -766,9 +803,11 @@ sub login ($$$) {
               if (defined $login_result->{multiple_accounts_found}) {
                 $log_data->{result} = 'success';
                 $log_data->{multiple_accounts} = 1;
-                return $session_row->update ({data => $session_data}, source_name => 'master')->then (sub {
+                $handoff->{awaiting_selection} = 1 if $handoff;
+                return Accounts::Web->save_session_data ($app, $session_row)->then (sub {
                   return {status => 200, json => {
                     needs_account_selection => 1,
+                    ($handoff ? (has_handoff => 1) : ()),
                     accounts => $login_result->{accounts},
                   }};
                 });
@@ -864,7 +903,7 @@ sub login ($$$) {
             addr => $addr,
             id => $email_id,
           };
-          return $session_row->update ({data => $session_data}, source_name => 'master');
+          return Accounts::Web->save_session_data ($app, $session_row);
         }
       })->then (sub {
         return $app->send_json ($json);
@@ -1616,36 +1655,33 @@ sub login_account ($$$$;%) {
     linked_id => Dongry::Type->serialize ('text', $link->{id}),
   }, source_name => 'master')->then (sub {
     my $links = $_[0]->all;
-    # XXX filter by account status?
-
-    if (@$links) {
-      if (defined $args{selected_account_id}) {
-        $links = [grep { $_->{account_id} eq $args{selected_account_id} } @$links];
-        return $app->throw_error_json
-            ({reason => 'Selected account did not match linked accounts'})
-            unless @$links == 1;
-
-        #
-      } elsif ($session_data->{action}->{select_account_on_multiple} and
-               @$links > 1) {
-        my @account_ids = map { $_->{account_id} } @$links;
-        return $app->db->select ('account', {
-          account_id => {-in => \@account_ids, user_status => 1, admin_status => 1},
-        }, fields => ['account_id', 'name'], source_name => 'master')->then(sub {
-          my $accounts = $_[0]->all_as_rows;
-          return [{
-            multiple_accounts_found => 1,
-            accounts => [map {
-              {account_id => ''.$_->get ('account_id'),
-               name => $_->get ('name')};
-            } @$accounts],
-          }];
-        });
-      } else {
-        #
+    if (defined $args{selected_account_id}) {
+      my @selected = grep { $_->{account_id} eq $args{selected_account_id} } @$links;
+      return $app->throw_error_json
+          ({reason => 'Selected account did not match linked accounts'})
+          unless @selected == 1;
+      return \@selected;
+    }
+    return $links unless $session_data->{action}->{select_account_on_multiple} and @$links > 1;
+    my @ids = map { $_->{account_id} } @$links;
+    return $app->db->select ('account', {
+      account_id => {-in => \@ids}, user_status => 1, admin_status => 1,
+    }, fields => ['account_id', 'name'], source_name => 'master')->then (sub {
+      my $accounts = $_[0]->all_as_rows;
+      return $app->throw_error_json ({status => 403, reason => 'Account disabled'}) unless @$accounts;
+      if (@$accounts == 1) {
+        my $id = $accounts->[0]->get ('account_id');
+        return [grep { $_->{account_id} eq $id } @$links];
       }
-      $links = [$links->[0]];
-    } # @$links
+      return {
+        multiple_accounts_found => 1,
+        accounts => [map { +{account_id => ''.$_->get ('account_id'), name => $_->get ('name')} } @$accounts],
+      };
+    });
+  })->then (sub {
+    my $links = shift;
+    return [$links] if ref $links eq 'HASH'; # Present the eligible choices.
+    $links = [$links->[0]] if @$links;
 
     my $token1 = '';
     my $token2 = '';
@@ -1948,13 +1984,15 @@ sub finalize_login_session ($$$) {
     }
   }
 
+  delete $session_data->{handoff_request} if ($session_data->{action}->{operation} // '') eq 'login';
+  if (Accounts::Web::Handoff->verified ($session_data)) {
+    $session_data->{handoff_audit} = $log_extra;
+    $json->{has_handoff} = 1;
+    $json->{account_id} = $session_data->{account_id};
+  }
   delete $session_data->{action};
-  return $class->write_session_log ($app, $session_row, $time,
-      force => 1, extra_data => $log_extra)->then (sub {
-    return $session_row->update ({data => $session_data}, source_name => 'master')->then (sub {
-      return $json;
-    });
-  });
+  return Accounts::Web->save_session_data ($app, $session_row,
+      login_log => $log_extra, time => $time)->then (sub { return $json });
 } # finalize_login_session
 
 ## An account link object:
