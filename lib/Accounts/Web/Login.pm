@@ -138,6 +138,15 @@ sub login ($$$) {
     ##   |select_account_on_multiple| : Boolean - If true and when there
     ##                    are multiple possible accounts, a list of them
     ##                    is returned.  If false, one of them are chosen.
+    ##   |handoff_client| : String? - Optional handoff client ID (/login only;
+    ##                    rejected on /link).  When any handoff_* parameter
+    ##                    is specified, |handoff_client|, |handoff_challenge|,
+    ##                    and |handoff_state| must all be valid for the
+    ##                    session's |sk_context| and |server|.
+    ##   |handoff_challenge| : String? - Base64url SHA-256 PKCE challenge
+    ##                    (43 characters) for app handoff.
+    ##   |handoff_state| : String? - Opaque CSRF state (32..128 characters)
+    ##                    for app handoff.
     ##
     ##   Initiate the OAuth flow.  Then:
     ##
@@ -169,6 +178,10 @@ sub login ($$$) {
     ##
     ## Returns:
     ##
+    ##   |authorization_url| : URL : The OAuth authorization URL to redirect to.
+    ##   |callback_state| : String? : The 50-character OAuth callback |state|
+    ##                    value, returned only when a handoff flow was
+    ##                    requested.
     ##   |is_new| : Boolean :  Whether it is a new login to the account or not.
     ##   |lk|  : cookie-value string? :  The |lk| cookie value, if necessary.
     ##   |lk_expires| : Timestamp? :     The expiration timestamp of |lk|.
@@ -290,6 +303,8 @@ sub login ($$$) {
     ##
     ##   |needs_account_selection| : Boolean   - True when there are
     ##                            multiple candidate accounts.
+    ##   |has_handoff| : Boolean? - True when the session belongs to an
+    ##                            in-progress or completed app handoff flow.
     ##   |accounts| : Array?    - The candidate accounts.
     ##     |account_id| : ID    - The account ID.
     ##     |name| : Text        - The account's name.
@@ -496,6 +511,12 @@ sub login ($$$) {
     ##   |app_data| : Object?   - Application-specific data given when
     ##                            the flow has started, if any and login
     ##                            successed.
+    ##   |account_id| : ID      - The selected account ID.
+    ##   |has_handoff| : Boolean? - True when the session completed an app
+    ##                            handoff flow.
+    ##   |lk| : cookie-value string? - The |lk| cookie value, if necessary.
+    ##   |lk_expires| : Timestamp? - The expiration timestamp of |lk|.
+    ##   |is_new| : Boolean?    - Whether this login issued a new |lk|.
     ##
     $app->requires_request_method ({POST => 1});
     $app->requires_api_key;
@@ -554,6 +575,16 @@ sub login ($$$) {
     ## Parameters
     ##   |sk_context|, |sk|
     ##   |addr| : Text : Email address.
+    ##   |handoff_client| : String? : Optional handoff client ID.  When any
+    ##                                |handoff_*| parameter is specified,
+    ##                                |handoff_client|, |handoff_challenge|,
+    ##                                and |handoff_state| must all be valid
+    ##                                for the session's |sk_context| and
+    ##                                provider |email|.
+    ##   |handoff_challenge| : String? : Base64url SHA-256 PKCE challenge
+    ##                                (43 characters) for app handoff.
+    ##   |handoff_state| : String? : Opaque CSRF state (32..128 characters)
+    ##                                for app handoff.
     ##   Operation source parameters.
     ##
     ## Returns
@@ -721,6 +752,19 @@ sub login ($$$) {
     ##   |addr| : Text : Email address.
     ##   |secret_number| : Text : The secret number.
     ##   Operation source parameters.
+    ##
+    ## Returns
+    ##   |needs_account_selection| : Boolean? - True when multiple candidate
+    ##                                accounts exist.
+    ##   |accounts| : Array?         - Candidate accounts when selection is
+    ##                                needed (|account_id|, |name|).
+    ##   |has_handoff| : Boolean?    - True when an app handoff flow is in
+    ##                                progress or completed.
+    ##   |account_id| : ID?          - The logged-in account ID on completion.
+    ##   |app_data| : Object?        - Application data if any.
+    ##   |lk| : cookie-value string? - The |lk| cookie value, if necessary.
+    ##   |lk_expires| : Timestamp?   - The expiration timestamp of |lk|.
+    ##   |is_new| : Boolean?         - Whether this login issued a new |lk|.
     ##
     $app->requires_request_method ({POST => 1});
     $app->requires_api_key;
