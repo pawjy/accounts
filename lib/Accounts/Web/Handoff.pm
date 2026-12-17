@@ -84,6 +84,11 @@ sub account ($$$$) {
   });
 }
 
+## /session/handoff/issue - Issue a one-time handoff code
+## /session/handoff/redeem - Redeem a handoff code for a target session
+##
+## Both endpoints accept POST with an API key and return |Cache-Control:
+## no-store|.  See |issue| and |redeem| below for parameters and returns.
 sub main ($$$) {
   my ($class, $app, $operation) = @_;
   $app->requires_request_method ({POST => 1});
@@ -104,6 +109,29 @@ sub main ($$$) {
   });
 }
 
+## /session/handoff/issue - Exchange a verified source session for a
+##                          one-time handoff code
+##
+## Parameters
+##
+##   |sk_context|, |sk|, |sk_max_age|
+##                            The authenticated source session with a
+##                            verified pending handoff request.  Required.
+##   |client_info| : JSON     A JSON object (up to 1024 bytes) describing
+##                            the target client for audit logging.  Required.
+##
+## Returns
+##
+##   |code| : String          The one-time handoff code (43 base64url
+##                            characters, valid for 60 seconds).
+##   |state| : String         The opaque |handoff_state| bound to the
+##                            handoff request.
+##   |redirect_uri| : URL     The configured redirect URI of the handoff
+##                            client.
+##
+## On invalid, expired, or unverified handoff state, responds with HTTP
+## 400 error JSON (|reason|).  On success, stores the one-time handoff
+## grant (60s TTL) and deletes the source session in one transaction.
 sub issue ($$$) {
   my ($class, $app, $tr) = @_;
   my $raw = $app->bare_param ('client_info');
@@ -153,6 +181,32 @@ sub issue ($$$) {
   });
 }
 
+## /session/handoff/redeem - Redeem a one-time handoff code for a session
+##                           in the client's target context
+##
+## Parameters
+##
+##   |client_id| : String     The configured handoff client ID.  Required.
+##   |sk_context| : String    The client's source |sk_context|.  Required.
+##   |code| : String          The 43-character base64url one-time handoff
+##                            code returned by /session/handoff/issue.
+##                            Required.
+##   |code_verifier| : String PKCE verifier (43..128 characters matching
+##                            |[A-Za-z0-9._~-]|) whose SHA-256 base64url
+##                            digest equals |handoff_challenge|.  Required.
+##   Operation source parameters.
+##
+## Returns
+##
+##   |sk| : String            The newly created session key in the client's
+##                            |target_context|.
+##   |sk_expires| : Timestamp The expiration timestamp of the new session.
+##   |set_sk| : Boolean       Always |1|.
+##
+## On invalid/expired/replayed code, inactive account, or PKCE mismatch,
+## responds with HTTP 400 error JSON (|reason|).  On success, creates the
+## target session and its audit log, and deletes the one-time grant in one
+## transaction.
 sub redeem ($$$) {
   my ($class, $app, $tr) = @_;
   my $id = $app->bare_param ('client_id');
