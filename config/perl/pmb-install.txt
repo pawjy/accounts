@@ -28,7 +28,6 @@ HTML::Entities~3.87
 HTML::Tagset~3.24
 HTTP::Cookies~6.12
 HTTP::Date~6.08
-HTTP::Message~7.04
 HTTP::Negotiate~6.01
 HTTP::Request~7.04
 IO::AIO~4.81
@@ -45,7 +44,7 @@ Math::BigInt~2.005003
 Method::WeakCallback~0.04
 Net::HTTP~6.24
 Net::SSLeay
-OAuth::Lite::Consumer
+OAuth::Lite::AuthMethod
 Path::Class~0.37
 Path::Tiny~0.152
 Pod::Usage~2.05
